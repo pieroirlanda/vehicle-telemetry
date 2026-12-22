@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Vehicle Telemetry</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+  :root { --bg:#0f1216; --card:#181d24; --text:#e6e9ee; --muted:#8b95a3; --ok:#3ecf8e; --warn:#f5a524; --bad:#f25f5c; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; gap:12px; align-items:center; padding:14px 20px; flex-wrap:wrap; }
+  h1 { font-size:18px; margin:0 12px 0 0; }
+  input { background:var(--card); color:var(--text); border:1px solid #2a313b; border-radius:6px; padding:7px 10px; }
+  #url { width:min(520px, 90vw); }
+  button { background:#2d6cdf; color:white; border:0; border-radius:6px; padding:8px 14px; cursor:pointer; }
+  .grid { display:grid; gap:14px; padding:0 20px 20px; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+  .card { background:var(--card); border-radius:10px; padding:14px; }
+  .card h2 { font-size:13px; color:var(--muted); margin:0 0 10px; font-weight:600; text-transform:uppercase; letter-spacing:.04em; }
+  .stats { display:grid; grid-template-columns: repeat(auto-fit, minmax(120px,1fr)); gap:10px; padding:0 20px 14px; }
+  .stat { background:var(--card); border-radius:10px; padding:12px; }
+  .stat .label { color:var(--muted); font-size:12px; }
+  .stat .value { font-size:22px; font-weight:650; margin-top:4px; font-variant-numeric: tabular-nums; }
+  #map { height:320px; border-radius:8px; }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); }
+  #status { color:var(--muted); font-size:13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Vehicle Telemetry</h1>
+  <input id="url" placeholder="Paste your Lambda Function URL">
+  <input id="device" value="vehicle-01" size="12">
+  <button id="go">Connect</button>
+  <span id="status">not connected</span>
+</header>
+
+<div class="stats">
+  <div class="stat"><div class="label">Last packet</div><div class="value" id="s-age">–</div></div>
+  <div class="stat"><div class="label">RSSI</div><div class="value" id="s-rssi">–</div></div>
+  <div class="stat"><div class="label">Link margin</div><div class="value" id="s-margin">–</div></div>
+  <div class="stat"><div class="label">Packet loss</div><div class="value" id="s-loss">–</div></div>
+  <div class="stat"><div class="label">Distance</div><div class="value" id="s-dist">–</div></div>
+  <div class="stat"><div class="label">Battery</div><div class="value" id="s-batt">–</div></div>
+</div>
+
+<div class="grid">
+  <div class="card"><h2>Position</h2><div id="map"></div></div>
+  <div class="card"><h2>RSSI vs time</h2><canvas id="c-rssi"></canvas></div>
+  <div class="card"><h2>RSSI vs distance (your path loss curve)</h2><canvas id="c-pl"></canvas></div>
+  <div class="card"><h2>Battery voltage &amp; current</h2><canvas id="c-batt"></canvas></div>
+</div>
+
+<script>
+const SENSITIVITY_DBM = -110;   // keep in sync with simulator.py
+const POLL_MS = 2000;
+let timer = null, lastTs = 0, lastRunId = 0;
+
+// ---------- remember the URL between visits ----------
+const urlBox = document.getElementById('url'), devBox = document.getElementById('device');
+try { urlBox.value = localStorage.getItem('telemetryUrl') || ''; } catch (e) {}
+
+// ---------- charts ----------
+Chart.defaults.color = '#8b95a3';
+Chart.defaults.borderColor = '#2a313b';
+Chart.defaults.animation = false;
+const line = (label, color, extra={}) => ({ label, data: [], borderColor: color, backgroundColor: color, pointRadius: 0, borderWidth: 1.5, ...extra });
+
+const rssiChart = new Chart(document.getElementById('c-rssi'), {
+  type: 'line',
+  data: { labels: [], datasets: [ line('RSSI (dBm)', '#4ea1ff'), line('Sensitivity', '#f25f5c', { borderDash: [6,4] }) ] },
+  options: { scales: { x: { ticks: { maxTicksLimit: 6 } }, y: { title: { display: true, text: 'dBm' } } } }
+});
+
+const plChart = new Chart(document.getElementById('c-pl'), {
+  type: 'scatter',
+  data: { datasets: [ { label: 'Measured RSSI', data: [], backgroundColor: '#4ea1ff', pointRadius: 2 } ] },
+  options: { scales: {
+    x: { type: 'logarithmic', title: { display: true, text: 'distance (m, log scale)' } },
+    y: { title: { display: true, text: 'RSSI (dBm)' } } } }
+});
+
+const battChart = new Chart(document.getElementById('c-batt'), {
+  type: 'line',
+  data: { labels: [], datasets: [ line('Voltage (V)', '#3ecf8e', { yAxisID: 'v' }), line('Current (A)', '#f5a524', { yAxisID: 'a' }) ] },
+  options: { scales: {
+    x: { ticks: { maxTicksLimit: 6 } },
+    v: { position: 'left', title: { display: true, text: 'V' } },
+    a: { position: 'right', title: { display: true, text: 'A' }, grid: { drawOnChartArea: false } } } }
+});
+
+// ---------- map ----------
+const map = L.map('map').setView([28.6, -81.2], 12);
+// Esri dark gray basemap (no API key; OSM's own servers block pages opened as local files)
+L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}', {
+  attribution: 'Tiles &copy; Esri &mdash; Esri, HERE, Garmin, &copy; OpenStreetMap contributors', maxZoom: 16
+}).addTo(map);
+const track = L.polyline([], { color: '#4ea1ff', weight: 3 }).addTo(map);
+const vehicle = L.circleMarker([0,0], { radius: 7, color: '#fff', fillColor: '#4ea1ff', fillOpacity: 1 }).addTo(map);
+let gsMarker = null, firstFix = true;
+
+// ---------- helpers ----------
+const fmtTime = ts => new Date(ts).toLocaleTimeString();
+function setStat(id, text, cls='') { const el = document.getElementById(id); el.textContent = text; el.className = 'value ' + cls; }
+
+// ---------- polling ----------
+async function poll() {
+  const base = urlBox.value.trim().replace(/\/$/, '');
+  try {
+    const res = await fetch(`${base}/?device=${encodeURIComponent(devBox.value)}&limit=300`);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    render(data);
+    document.getElementById('status').textContent = 'live · updated ' + new Date().toLocaleTimeString();
+  } catch (e) {
+    document.getElementById('status').textContent = 'error: ' + e.message;
+  }
+}
+
+function render({ items, alerts }) {
+  if (!items.length) { document.getElementById('status').textContent = 'connected, no data yet'; return; }
+
+  // Only use the current simulator run: seq restarts at 1 each run,
+  // so cut everything before the last point where seq went backwards.
+  let start = 0;
+  for (let i = 1; i < items.length; i++) if (items[i].seq < items[i - 1].seq) start = i;
+  if (start > 0) items = items.slice(start);
+  // re-zoom the map once when a new run shows up
+  const runId = items[0].ts - items[0].seq * 1000;
+  if (Math.abs(runId - lastRunId) > 5000) { firstFix = true; lastRunId = runId; }
+  const last = items[items.length - 1];
+  lastTs = last.ts;
+
+  // packet loss from gaps in the sequence numbers
+  const seqs = items.map(i => i.seq);
+  const expected = Math.max(...seqs) - Math.min(...seqs) + 1;
+  const loss = Math.max(0, 100 * (1 - new Set(seqs).size / expected));
+
+  setStat('s-rssi', `${last.rssi_dbm.toFixed(1)} dBm`);
+  setStat('s-margin', `${last.link_margin_db.toFixed(1)} dB`, alerts.link_weak ? 'bad' : last.link_margin_db < 15 ? 'warn' : 'ok');
+  setStat('s-loss', `${loss.toFixed(1)} %`, loss > 20 ? 'bad' : loss > 5 ? 'warn' : 'ok');
+  setStat('s-dist', `${(last.distance_m / 1000).toFixed(2)} km`);
+  setStat('s-batt', `${last.battery_v.toFixed(2)} V`, alerts.battery_low ? 'bad' : 'ok');
+
+  const labels = items.map(i => fmtTime(i.ts));
+  rssiChart.data.labels = labels;
+  rssiChart.data.datasets[0].data = items.map(i => i.rssi_dbm);
+  rssiChart.data.datasets[1].data = items.map(() => SENSITIVITY_DBM);
+  rssiChart.update();
+
+  plChart.data.datasets[0].data = items.filter(i => i.distance_m > 1).map(i => ({ x: i.distance_m, y: i.rssi_dbm }));
+  plChart.update();
+
+  battChart.data.labels = labels;
+  battChart.data.datasets[0].data = items.map(i => i.battery_v);
+  battChart.data.datasets[1].data = items.map(i => i.current_a);
+  battChart.update();
+
+  const path = items.map(i => [i.lat, i.lon]);
+  track.setLatLngs(path);
+  vehicle.setLatLng([last.lat, last.lon]);
+  if (!gsMarker && last.gs_lat !== undefined) {
+    gsMarker = L.marker([last.gs_lat, last.gs_lon]).addTo(map).bindTooltip('Ground station');
+  }
+  if (firstFix) { map.fitBounds(L.latLngBounds(path.concat(gsMarker ? [gsMarker.getLatLng()] : [])).pad(0.3)); firstFix = false; }
+}
+
+// "last packet" age ticks every second, so you can see the link drop out
+setInterval(() => {
+  if (!lastTs) return;
+  const age = (Date.now() - lastTs) / 1000;
+  setStat('s-age', age < 60 ? `${age.toFixed(0)} s ago` : `${(age/60).toFixed(1)} min ago`, age > 10 ? 'bad' : age > 3 ? 'warn' : 'ok');
+}, 1000);
+
+document.getElementById('go').onclick = () => {
+  try { localStorage.setItem('telemetryUrl', urlBox.value.trim()); } catch (e) {}
+  clearInterval(timer); firstFix = true; poll(); timer = setInterval(poll, POLL_MS);
+};
+</script>
+</body>
+</html>
