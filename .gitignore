@@ -1,0 +1,5 @@
+certs/
+*.pem
+*.pem.crt
+*.pem.key
+__pycache__/
